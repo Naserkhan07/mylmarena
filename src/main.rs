@@ -308,18 +308,20 @@ async fn next_job(
         return Err(StatusCode::UNAUTHORIZED);
     }
     *state.last_worker_seen.write().await = Some(Instant::now());
+    let need_sync = state.models.read().await.len() <= 10;
 
     if let Some(job) = state.job_queue.write().await.pop_front() {
-        return Ok(Json(json!({ "job": job })));
+        return Ok(Json(json!({ "job": job, "need_sync": need_sync })));
     }
 
     let _ = tokio::time::timeout(Duration::from_secs(20), state.job_notify.notified()).await;
     *state.last_worker_seen.write().await = Some(Instant::now());
+    let need_sync = state.models.read().await.len() <= 10;
 
     if let Some(job) = state.job_queue.write().await.pop_front() {
-        Ok(Json(json!({ "job": job })))
+        Ok(Json(json!({ "job": job, "need_sync": need_sync })))
     } else {
-        Ok(Json(json!({ "job": Value::Null })))
+        Ok(Json(json!({ "job": Value::Null, "need_sync": need_sync })))
     }
 }
 
@@ -1031,4 +1033,5 @@ async fn arena_compare(
     }))
     .into_response()
 }
+
 
