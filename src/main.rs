@@ -14,7 +14,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     env,
     sync::Arc,
@@ -61,6 +61,8 @@ struct AppState {
     http: Client,
     api_key: String,
     models: RwLock<HashMap<String, ArenaModel>>,
+    disabled_uuids: RwLock<HashSet<String>>,
+    discovered_routes: RwLock<Vec<String>>,
     job_queue: RwLock<VecDeque<EvalJob>>,
     job_notify: Notify,
     waiters: RwLock<HashMap<String, oneshot::Sender<JobResultSubmission>>>,
@@ -104,6 +106,7 @@ struct CompareRequest {
 #[derive(Deserialize)]
 struct SessionPushRequest {
     models: Option<Vec<ArenaModel>>,
+    routes: Option<Vec<String>>,
 }
 
 struct ArenaEvalResult {
@@ -175,6 +178,8 @@ async fn main() {
         http,
         api_key,
         models: RwLock::new(default_models()),
+        disabled_uuids: RwLock::new(HashSet::new()),
+        discovered_routes: RwLock::new(Vec::new()),
         job_queue: RwLock::new(VecDeque::new()),
         job_notify: Notify::new(),
         waiters: RwLock::new(HashMap::new()),
@@ -213,11 +218,13 @@ async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .await
         .map(|t| t.elapsed() < Duration::from_secs(35))
         .unwrap_or(false);
+    let routes = state.discovered_routes.read().await.clone();
     Json(json!({
         "status": "ok",
         "service": "RustArenaBridge",
         "browser_worker_connected": worker_connected,
-        "registered_models": model_count
+        "registered_models": model_count,
+        "discovered_api_routes": routes
     }))
 }
 
@@ -270,14 +277,21 @@ async fn push_session(
         return Err(StatusCode::UNAUTHORIZED);
     }
     *state.last_worker_seen.write().await = Some(Instant::now());
+    let disabled = state.disabled_uuids.read().await.clone();
+
     if let Some(models) = payload.models {
         if !models.is_empty() {
             let mut map = state.models.write().await;
             for m in models {
-                if !m.id.is_empty() && !m.uuid.is_empty() {
+                if !m.id.is_empty() && !m.uuid.is_empty() && !disabled.contains(&m.uuid) {
                     map.insert(m.id.clone(), m);
                 }
             }
+        }
+    }
+    if let Some(routes) = payload.routes {
+        if !routes.is_empty() {
+            *state.discovered_routes.write().await = routes;
         }
     }
     Ok(Json(json!({
@@ -324,51 +338,128 @@ async fn submit_job_result(
     Ok(Json(json!({ "status": "ok" })))
 }
 
-fn pick_best_for_category(map: &HashMap<String, ArenaModel>, category: &str, needs_vision: bool) -> Option<ArenaModel> {
+fn ranked_candidates_for_category(
+    map: &HashMap<String, ArenaModel>,
+    disabled: &HashSet<String>,
+    category: &str,
+    needs_vision: bool,
+) -> Vec<(String, String, String)> {
     let preferred_keywords: &[&str] = match category {
-        "search" => &["sonar-reasoning-pro", "sonar-pro", "gemini", "search", "sonar"],
-        "image" => &["imagen-4", "flux-1.1-pro", "gpt-image", "seedream", "imagen", "flux"],
-        "video" => &["veo-3", "veo-2", "sora", "kling", "seedance", "wan", "veo"],
-        "code" => &["claude-opus", "claude-sonnet", "gemini-4", "kimi-k3", "deepseek", "codex"],
-        _ if needs_vision => &["gemini-4", "gemini-3.8", "kimi-k3", "claude-sonnet", "gpt-5", "gpt-6"],
-        _ => &["gemini-4", "kimi-k3", "claude-sonnet", "mimo-v2", "deepseek", "gpt-6"],
+        "search" => &[
+            "gpt-6.1-terra-low",
+            "grok-4.7-xhigh",
+            "claude-haiku-5.5-high",
+            "deepseek-v4.1-flash-max",
+            "kimi-k3",
+            "mimo-v2.6-pro",
+            "minimax-m3",
+            "mistral-large-4-high",
+        ],
+        "image" => &[
+            "flux-3.1-image",
+            "seedream-5.5",
+            "seedream-5.0-pro",
+            "ideogram-4-6",
+            "recraft-v4.1-flash-v2",
+            "gpt-image-2 (medium)",
+            "flux-3-image-klein",
+            "seedream-5.0-lite",
+        ],
+        "video" => &[
+            "veo-3.1-fast-audio",
+            "veo-3.1-audio",
+            "sora-2",
+            "kling-v3",
+            "seedance-v1-pro",
+            "hailuo-3",
+            "wan2.7-t2v",
+            "runway-gen-4.5",
+        ],
+        "code" => &[
+            "claude-opus-5.5-high",
+            "claude-sonnet-5-5-high",
+            "gemini-4-hydrogen-high",
+            "gpt-6-luna-max",
+            "kimi-k3",
+        ],
+        _ if needs_vision => &[
+            "gemini-4-neon-high",
+            "gemini-4-hydrogen-high",
+            "gemini-4-carbon-high",
+            "claude-sonnet-5-5-high",
+            "gpt-6-luna-max",
+            "MiniMax-M4",
+        ],
+        _ => &[
+            "gemini-4-hydrogen-high",
+            "claude-sonnet-5-5-high",
+            "gpt-6-luna-max",
+            "kimi-k3",
+            "MiniMax-M4",
+            "mimo-v2.6-pro",
+        ],
+    };
+
+    let mut out = Vec::new();
+    let mut seen_uuids = HashSet::new();
+
+    let push_if_valid = |m: &ArenaModel, out: &mut Vec<(String, String, String)>, seen: &mut HashSet<String>| {
+        if m.uuid.is_empty() || disabled.contains(&m.uuid) || seen.contains(&m.uuid) {
+            return;
+        }
+        if needs_vision && !m.supports_vision {
+            return;
+        }
+        if category != "chat" && m.modality != category {
+            return;
+        }
+        seen.insert(m.uuid.clone());
+        let arena_mod = if m.modality == "code" {
+            "chat".to_string()
+        } else {
+            m.modality.clone()
+        };
+        out.push((m.id.clone(), m.uuid.clone(), arena_mod));
     };
 
     for kw in preferred_keywords {
-        if let Some(m) = map.values().find(|m| {
-            !m.uuid.is_empty()
-                && (!needs_vision || m.supports_vision)
-                && (category == "chat" || m.modality == category)
-                && m.id.to_lowercase().contains(kw)
-        }) {
-            return Some(m.clone());
+        let kw_lower = kw.to_lowercase();
+        for m in map.values() {
+            if m.id.to_lowercase().contains(&kw_lower) {
+                push_if_valid(m, &mut out, &mut seen_uuids);
+            }
         }
     }
 
-    map.values()
-        .find(|m| {
-            !m.uuid.is_empty()
-                && (!needs_vision || m.supports_vision)
-                && (category == "chat" || m.modality == category)
-        })
-        .cloned()
+    let mut remaining: Vec<&ArenaModel> = map.values().collect();
+    remaining.sort_by(|a, b| a.id.cmp(&b.id));
+    for m in remaining {
+        push_if_valid(m, &mut out, &mut seen_uuids);
+    }
+
+    out.truncate(6);
+    out
 }
 
-async fn resolve_model(
+async fn resolve_candidates(
     state: &Arc<AppState>,
     requested: Option<&str>,
     fallback_modality: &str,
     needs_vision: bool,
-) -> Result<(String, String, String), String> {
+) -> Result<Vec<(String, String, String)>, String> {
     let raw_req = requested.unwrap_or("").trim();
     if raw_req.len() == 36 && raw_req.chars().filter(|c| *c == '-').count() == 4 {
-        return Ok((raw_req.to_string(), raw_req.to_string(), fallback_modality.to_string()));
+        return Ok(vec![(
+            raw_req.to_string(),
+            raw_req.to_string(),
+            fallback_modality.to_string(),
+        )]);
     }
 
     let map = state.models.read().await;
+    let disabled = state.disabled_uuids.read().await;
     let lower = raw_req.to_lowercase();
 
-    // Handle explicit alias names (arena-chat, arena-vision, arena-search, arena-image, arena-video, arena-code, arena-auto)
     let alias_category = match lower.as_str() {
         "" | "arena-auto" | "arena-chat" => Some("chat"),
         "arena-vision" => Some("vision"),
@@ -388,19 +479,21 @@ async fn resolve_model(
             cat
         };
         let vision_req = needs_vision || cat == "vision";
-        if let Some(chosen) = pick_best_for_category(&map, target_cat, vision_req) {
-            let arena_mod = if chosen.modality == "code" { "chat".into() } else { chosen.modality.clone() };
-            return Ok((chosen.id, chosen.uuid, arena_mod));
+        let cands = ranked_candidates_for_category(&map, &disabled, target_cat, vision_req);
+        if !cands.is_empty() {
+            return Ok(cands);
         }
         return Err(format!(
-            "No synced '{}' models found yet (currently {} total models). Open https://arena.ai/chat in Chrome with Tampermonkey enabled so the full Arena model catalog syncs.",
+            "No active '{}' models synced yet ({} total models loaded). Keep https://arena.ai/chat open in Chrome.",
             target_cat,
             map.len()
         ));
     }
 
-    // Match exact or case-insensitive real Arena model name (e.g. gemini-4-hydrogen-high, flux-1.1-pro, veo-3, etc.)
-    if let Some(m) = map.get(raw_req).or_else(|| map.values().find(|m| m.id.to_lowercase() == lower)) {
+    if let Some(m) = map
+        .get(raw_req)
+        .or_else(|| map.values().find(|m| m.id.to_lowercase() == lower))
+    {
         if !m.uuid.is_empty() {
             let arena_mod = if fallback_modality != "chat" {
                 fallback_modality.to_string()
@@ -409,15 +502,30 @@ async fn resolve_model(
             } else {
                 m.modality.clone()
             };
-            return Ok((m.id.clone(), m.uuid.clone(), arena_mod));
+            return Ok(vec![(m.id.clone(), m.uuid.clone(), arena_mod)]);
         }
     }
 
     Err(format!(
-        "Model '{}' was not found in synced Arena catalog ({} models loaded). Call GET /v1/models to list available models.",
+        "Model '{}' not found in synced Arena catalog ({} models loaded). Call GET /v1/models to list available models.",
         raw_req,
         map.len()
     ))
+}
+
+async fn mark_model_unavailable(state: &Arc<AppState>, uuid: &str) {
+    if uuid.is_empty() {
+        return;
+    }
+    state.disabled_uuids.write().await.insert(uuid.to_string());
+    state.models.write().await.retain(|_, m| m.uuid != uuid);
+}
+
+fn is_unavailable_model_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("no longer available")
+        || lower.contains("not available for user selection")
+        || lower.contains("models not found")
 }
 
 fn extract_prompt_and_attachments(messages: &[Value]) -> (String, Vec<Value>) {
@@ -449,7 +557,10 @@ fn extract_prompt_and_attachments(messages: &[Value]) -> (String, Vec<Value>) {
                             .or_else(|| p["image_url"].as_str())
                             .unwrap_or("");
                         if !url.is_empty() {
-                            let content_type = if url.starts_with("data:image/jpeg") || url.ends_with(".jpg") || url.ends_with(".jpeg") {
+                            let content_type = if url.starts_with("data:image/jpeg")
+                                || url.ends_with(".jpg")
+                                || url.ends_with(".jpeg")
+                            {
                                 "image/jpeg"
                             } else if url.starts_with("data:image/webp") || url.ends_with(".webp") {
                                 "image/webp"
@@ -591,6 +702,33 @@ async fn call_arena_evaluation(
     })
 }
 
+async fn run_with_fallback(
+    state: &Arc<AppState>,
+    candidates: Vec<(String, String, String)>,
+    prompt: &str,
+    attachments: Vec<Value>,
+) -> Result<(String, ArenaEvalResult), (String, String)> {
+    let mut last_err = String::from("No candidates available");
+    let mut last_model = String::new();
+
+    for (name, uuid, modality) in candidates {
+        last_model = name.clone();
+        match call_arena_evaluation(state, prompt, attachments.clone(), &uuid, None, &modality).await {
+            Ok(res) => return Ok((name, res)),
+            Err(e) => {
+                if is_unavailable_model_error(&e) {
+                    mark_model_unavailable(state, &uuid).await;
+                    last_err = e;
+                    continue;
+                }
+                return Err((name, e));
+            }
+        }
+    }
+
+    Err((last_model, last_err))
+}
+
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -602,7 +740,7 @@ async fn chat_completions(
 
     let (prompt, attachments) = extract_prompt_and_attachments(&req.messages);
     let has_images = !attachments.is_empty();
-    let (resolved_name, model_uuid, modality) = match resolve_model(&state, req.model.as_deref(), "chat", has_images).await {
+    let candidates = match resolve_candidates(&state, req.model.as_deref(), "chat", has_images).await {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -613,12 +751,12 @@ async fn chat_completions(
         }
     };
 
-    let eval = match call_arena_evaluation(&state, &prompt, attachments, &model_uuid, None, &modality).await {
+    let (resolved_name, eval) = match run_with_fallback(&state, candidates, &prompt, attachments).await {
         Ok(r) => r,
-        Err(e) => {
+        Err((model_name, e)) => {
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": { "message": e, "type": "arena_bridge_error", "resolved_model": resolved_name } })),
+                Json(json!({ "error": { "message": e, "type": "arena_bridge_error", "resolved_model": model_name } })),
             )
                 .into_response();
         }
@@ -688,17 +826,17 @@ async fn image_generations(
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid API key"}))).into_response();
     }
 
-    let (resolved_name, model_uuid, _) = match resolve_model(&state, req.model.as_deref(), "image", false).await {
+    let candidates = match resolve_candidates(&state, req.model.as_deref(), "image", false).await {
         Ok(v) => v,
         Err(e) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": { "message": e } }))).into_response();
         }
     };
 
-    let eval = match call_arena_evaluation(&state, &req.prompt, vec![], &model_uuid, None, "image").await {
+    let (resolved_name, eval) = match run_with_fallback(&state, candidates, &req.prompt, vec![]).await {
         Ok(r) => r,
-        Err(e) => {
-            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": { "message": e, "resolved_model": resolved_name } }))).into_response();
+        Err((model_name, e)) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": { "message": e, "resolved_model": model_name } }))).into_response();
         }
     };
 
@@ -764,17 +902,17 @@ async fn image_edits(
         })]
     };
 
-    let (resolved_name, model_uuid, _) = match resolve_model(&state, model.as_deref(), "image", true).await {
+    let candidates = match resolve_candidates(&state, model.as_deref(), "image", false).await {
         Ok(v) => v,
         Err(e) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": { "message": e } }))).into_response();
         }
     };
 
-    let eval = match call_arena_evaluation(&state, &prompt, attachments, &model_uuid, None, "image").await {
+    let (resolved_name, eval) = match run_with_fallback(&state, candidates, &prompt, attachments).await {
         Ok(r) => r,
-        Err(e) => {
-            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": { "message": e, "resolved_model": resolved_name } }))).into_response();
+        Err((model_name, e)) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": { "message": e, "resolved_model": model_name } }))).into_response();
         }
     };
 
@@ -810,17 +948,17 @@ async fn video_generations(
         vec![]
     };
 
-    let (resolved_name, model_uuid, _) = match resolve_model(&state, req.model.as_deref(), "video", false).await {
+    let candidates = match resolve_candidates(&state, req.model.as_deref(), "video", false).await {
         Ok(v) => v,
         Err(e) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": { "message": e } }))).into_response();
         }
     };
 
-    let eval = match call_arena_evaluation(&state, &req.prompt, attachments, &model_uuid, None, "video").await {
+    let (resolved_name, eval) = match run_with_fallback(&state, candidates, &req.prompt, attachments).await {
         Ok(r) => r,
-        Err(e) => {
-            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": { "message": e, "resolved_model": resolved_name } }))).into_response();
+        Err((model_name, e)) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": { "message": e, "resolved_model": model_name } }))).into_response();
         }
     };
 
@@ -852,18 +990,22 @@ async fn arena_compare(
     }
 
     let mod_str = req.modality.as_deref().unwrap_or("chat");
-    let (_, uuid_a, _) = match resolve_model(&state, req.model_a.as_deref(), mod_str, false).await {
+    let cands_a = match resolve_candidates(&state, req.model_a.as_deref(), mod_str, false).await {
         Ok(v) => v,
         Err(e) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": { "message": e } }))).into_response();
         }
     };
     let uuid_b = if let Some(ref b) = req.model_b {
-        resolve_model(&state, Some(b), mod_str, false).await.ok().map(|v| v.1)
+        resolve_candidates(&state, Some(b), mod_str, false)
+            .await
+            .ok()
+            .and_then(|v| v.into_iter().next().map(|x| x.1))
     } else {
         None
     };
 
+    let (_, uuid_a, _) = cands_a.into_iter().next().unwrap();
     let eval = match call_arena_evaluation(&state, &req.prompt, vec![], &uuid_a, uuid_b.as_deref(), mod_str).await {
         Ok(r) => r,
         Err(e) => {
