@@ -445,6 +445,12 @@ fn ranked_candidates_for_category(
         if category != "chat" && m.modality != category {
             return;
         }
+        if category == "image" {
+            let l = m.id.to_lowercase();
+            if l.contains("edit") || l.contains("inpaint") || l.contains("upscale") || l.contains("img2img") || l.contains("kontext") {
+                return;
+            }
+        }
         seen.insert(m.uuid.clone());
         let arena_mod = if m.modality == "code" {
             "chat".to_string()
@@ -760,12 +766,14 @@ async fn run_with_fallback(
         match call_arena_evaluation(state, prompt, attachments.clone(), &uuid, None, &modality).await {
             Ok(res) => return Ok((name, res)),
             Err(e) => {
-                if is_retryable_model_error(&e) {
-                    if is_permanent_unavailable_error(&e) {
-                        mark_model_unavailable(state, &uuid).await;
-                    }
+                if is_permanent_unavailable_error(&e) {
+                    mark_model_unavailable(state, &uuid).await;
                     last_err = e;
                     continue;
+                }
+                if is_retryable_model_error(&e) {
+                    last_err = e;
+                    break;
                 }
                 return Err((name, e));
             }
@@ -1120,3 +1128,4 @@ async fn arena_compare(
     }))
     .into_response()
 }
+
