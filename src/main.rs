@@ -63,6 +63,7 @@ struct AppState {
     models: RwLock<HashMap<String, ArenaModel>>,
     disabled_uuids: RwLock<HashSet<String>>,
     discovered_routes: RwLock<Vec<String>>,
+    captured_templates: RwLock<HashMap<String, Value>>,
     job_queue: RwLock<VecDeque<EvalJob>>,
     job_notify: Notify,
     waiters: RwLock<HashMap<String, oneshot::Sender<JobResultSubmission>>>,
@@ -107,6 +108,7 @@ struct CompareRequest {
 struct SessionPushRequest {
     models: Option<Vec<ArenaModel>>,
     routes: Option<Vec<String>>,
+    templates: Option<HashMap<String, Value>>,
 }
 
 struct ArenaEvalResult {
@@ -180,6 +182,7 @@ async fn main() {
         models: RwLock::new(default_models()),
         disabled_uuids: RwLock::new(HashSet::new()),
         discovered_routes: RwLock::new(Vec::new()),
+        captured_templates: RwLock::new(HashMap::new()),
         job_queue: RwLock::new(VecDeque::new()),
         job_notify: Notify::new(),
         waiters: RwLock::new(HashMap::new()),
@@ -197,6 +200,7 @@ async fn main() {
         .route("/v1/arena/session", post(push_session))
         .route("/v1/arena/next-job", get(next_job))
         .route("/v1/arena/job-result", post(submit_job_result))
+        .route("/v1/arena/debug", get(arena_debug))
         .with_state(state);
 
     let port: u16 = env::var("PORT")
@@ -234,6 +238,20 @@ fn check_auth(headers: &HeaderMap, expected: &str) -> bool {
         return token == expected;
     }
     false
+}
+
+async fn arena_debug(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if !check_auth(&headers, &state.api_key) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(json!({
+        "registered_models": state.models.read().await.len(),
+        "discovered_api_routes": *state.discovered_routes.read().await,
+        "captured_templates": *state.captured_templates.read().await
+    })))
 }
 
 async fn list_models(
@@ -292,6 +310,14 @@ async fn push_session(
     if let Some(routes) = payload.routes {
         if !routes.is_empty() {
             *state.discovered_routes.write().await = routes;
+        }
+    }
+    if let Some(templates) = payload.templates {
+        if !templates.is_empty() {
+            let mut tmap = state.captured_templates.write().await;
+            for (k, v) in templates {
+                tmap.insert(k, v);
+            }
         }
     }
     Ok(Json(json!({
@@ -354,51 +380,38 @@ fn ranked_candidates_for_category(
             "deepseek-v4.1-flash-max",
             "kimi-k3",
             "mimo-v2.6-pro",
-            "minimax-m3",
-            "mistral-large-4-high",
         ],
         "image" => &[
-            "flux-3.1-image",
             "seedream-5.5",
-            "seedream-5.0-pro",
             "ideogram-4-6",
+            "flux-3.1-image",
             "recraft-v4.1-flash-v2",
-            "gpt-image-2 (medium)",
-            "flux-3-image-klein",
-            "seedream-5.0-lite",
+            "seedream-5.0-pro",
         ],
         "video" => &[
             "veo-3.1-fast-audio",
-            "veo-3.1-audio",
             "sora-2",
             "kling-v3",
             "seedance-v1-pro",
             "hailuo-3",
-            "wan2.7-t2v",
-            "runway-gen-4.5",
         ],
         "code" => &[
             "claude-opus-5.5-high",
             "claude-sonnet-5-5-high",
             "gemini-4-hydrogen-high",
             "gpt-6-luna-max",
-            "kimi-k3",
         ],
         _ if needs_vision => &[
             "gemini-4-neon-high",
             "gemini-4-hydrogen-high",
-            "gemini-4-carbon-high",
             "claude-sonnet-5-5-high",
             "gpt-6-luna-max",
-            "MiniMax-M4",
         ],
         _ => &[
             "gemini-4-hydrogen-high",
             "claude-sonnet-5-5-high",
             "gpt-6-luna-max",
             "kimi-k3",
-            "MiniMax-M4",
-            "mimo-v2.6-pro",
         ],
     };
 
@@ -439,7 +452,8 @@ fn ranked_candidates_for_category(
         push_if_valid(m, &mut out, &mut seen_uuids);
     }
 
-    out.truncate(6);
+    // Keep to 2 attempts so we never trigger Arena's rapid-request 429 limit
+    out.truncate(2);
     out
 }
 
@@ -722,7 +736,10 @@ async fn run_with_fallback(
     let mut last_err = String::from("No candidates available");
     let mut last_model = String::new();
 
-    for (name, uuid, modality) in candidates {
+    for (idx, (name, uuid, modality)) in candidates.into_iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         last_model = name.clone();
         match call_arena_evaluation(state, prompt, attachments.clone(), &uuid, None, &modality).await {
             Ok(res) => return Ok((name, res)),
@@ -1033,5 +1050,3 @@ async fn arena_compare(
     }))
     .into_response()
 }
-
-
