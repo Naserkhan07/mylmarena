@@ -305,13 +305,27 @@ async fn resolve_model(state: &Arc<AppState>, requested: Option<&str>, fallback_
         return (name.to_string(), fallback_modality.to_string());
     }
     let map = state.models.read().await;
+    let pick_for_modality = |target_mod: &str| -> String {
+        for cand in map.values() {
+            if cand.modality == target_mod && !cand.uuid.is_empty() {
+                return cand.uuid.clone();
+            }
+        }
+        String::new()
+    };
+
     if let Some(m) = map.get(name) {
         let mod_str = if fallback_modality != "chat" {
             fallback_modality.to_string()
         } else {
             m.modality.clone()
         };
-        return (m.uuid.clone(), mod_str);
+        let uuid = if m.uuid.is_empty() && mod_str != "chat" {
+            pick_for_modality(&mod_str)
+        } else {
+            m.uuid.clone()
+        };
+        return (uuid, mod_str);
     }
     let lower = name.to_lowercase();
     for m in map.values() {
@@ -321,8 +335,17 @@ async fn resolve_model(state: &Arc<AppState>, requested: Option<&str>, fallback_
             } else {
                 m.modality.clone()
             };
-            return (m.uuid.clone(), mod_str);
+            let uuid = if m.uuid.is_empty() && mod_str != "chat" {
+                pick_for_modality(&mod_str)
+            } else {
+                m.uuid.clone()
+            };
+            return (uuid, mod_str);
         }
+    }
+    if fallback_modality != "chat" {
+        let uuid = pick_for_modality(fallback_modality);
+        return (uuid, fallback_modality.to_string());
     }
     if fallback_modality == "chat" && !lower.contains("battle") {
         ("01a17964-d631-70ad-99d5-54f60ed1b6cd".into(), "chat".into())
@@ -755,3 +778,4 @@ async fn arena_compare(
     }))
     .into_response()
 }
+
