@@ -9,9 +9,7 @@
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use bytes::Bytes;
-use futures_util::{stream, StreamExt};
-use regex::Regex;
+use futures_util::stream;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,10 +20,8 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{oneshot, Notify, RwLock};
 use uuid::Uuid;
-
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ArenaModel {
@@ -35,21 +31,38 @@ struct ArenaModel {
     owned_by: String,
 }
 
-#[derive(Clone, Debug)]
-struct CaptchaTicket {
-    recaptcha_token: String,
-    cx: String,
-    created_at: Instant,
+#[derive(Clone, Debug, Serialize)]
+struct EvalJob {
+    job_id: String,
+    eval_id: String,
+    user_message_id: String,
+    model_a_message_id: String,
+    model_b_message_id: String,
+    mode: String,
+    model_a_id: String,
+    model_b_id: String,
+    prompt: String,
+    attachments: Vec<Value>,
+    modality: String,
+}
+
+#[derive(Deserialize)]
+struct JobResultSubmission {
+    job_id: String,
+    ok: bool,
+    status: Option<u16>,
+    raw_stream: Option<String>,
+    error: Option<String>,
 }
 
 struct AppState {
     http: Client,
     api_key: String,
-    cookie_header: RwLock<String>,
-    tickets: RwLock<VecDeque<CaptchaTicket>>,
-    ticket_notify: Notify,
-    pending_requests: RwLock<usize>,
     models: RwLock<HashMap<String, ArenaModel>>,
+    job_queue: RwLock<VecDeque<EvalJob>>,
+    job_notify: Notify,
+    waiters: RwLock<HashMap<String, oneshot::Sender<JobResultSubmission>>>,
+    last_worker_seen: RwLock<Option<Instant>>,
 }
 
 #[derive(Deserialize)]
@@ -64,13 +77,6 @@ struct ImageGenRequest {
     model: Option<String>,
     prompt: String,
     response_format: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ImageEditJsonRequest {
-    model: Option<String>,
-    prompt: String,
-    image: String,
 }
 
 #[derive(Deserialize)]
@@ -90,10 +96,6 @@ struct CompareRequest {
 
 #[derive(Deserialize)]
 struct SessionPushRequest {
-    #[serde(rename = "recaptchaV2Token")]
-    recaptcha_v2_token: Option<String>,
-    cx: Option<String>,
-    cookie: Option<String>,
     models: Option<Vec<ArenaModel>>,
 }
 
@@ -150,38 +152,20 @@ fn default_models() -> HashMap<String, ArenaModel> {
 #[tokio::main]
 async fn main() {
     let api_key = env::var("API_KEY").unwrap_or_else(|_| "sk-naveed-arena-2026".into());
-    let cookie_header = env::var("COOKIE_HEADER").unwrap_or_default();
-
-    let mut initial_tickets = VecDeque::new();
-    if let (Ok(rc), Ok(cx)) = (env::var("RECAPTCHA_TOKEN"), env::var("CX_TOKEN")) {
-        if !rc.trim().is_empty() && !cx.trim().is_empty() {
-            initial_tickets.push_back(CaptchaTicket {
-                recaptcha_token: rc.trim().to_string(),
-                cx: cx.trim().to_string(),
-                created_at: Instant::now(),
-            });
-        }
-    }
 
     let http = Client::builder()
-        .timeout(Duration::from_secs(300))
+        .timeout(Duration::from_secs(120))
         .build()
         .expect("Failed to build reqwest client");
 
     let state = Arc::new(AppState {
         http,
         api_key,
-        cookie_header: RwLock::new(cookie_header),
-        tickets: RwLock::new(initial_tickets),
-        ticket_notify: Notify::new(),
-        pending_requests: RwLock::new(0),
         models: RwLock::new(default_models()),
-    });
-
-    // Attempt initial live model discovery from arena.ai
-    let bg_state = state.clone();
-    tokio::spawn(async move {
-        let _ = sync_models_from_arena(&bg_state).await;
+        job_queue: RwLock::new(VecDeque::new()),
+        job_notify: Notify::new(),
+        waiters: RwLock::new(HashMap::new()),
+        last_worker_seen: RwLock::new(None),
     });
 
     let app = Router::new()
@@ -193,7 +177,8 @@ async fn main() {
         .route("/v1/videos/generations", post(video_generations))
         .route("/v1/arena/compare", post(arena_compare))
         .route("/v1/arena/session", post(push_session))
-        .route("/v1/arena/pending", get(check_pending))
+        .route("/v1/arena/next-job", get(next_job))
+        .route("/v1/arena/job-result", post(submit_job_result))
         .with_state(state);
 
     let port: u16 = env::var("PORT")
@@ -208,14 +193,17 @@ async fn main() {
 }
 
 async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let ticket_count = state.tickets.read().await.len();
     let model_count = state.models.read().await.len();
-    let has_cookie = !state.cookie_header.read().await.is_empty();
+    let worker_connected = state
+        .last_worker_seen
+        .read()
+        .await
+        .map(|t| t.elapsed() < Duration::from_secs(35))
+        .unwrap_or(false);
     Json(json!({
         "status": "ok",
         "service": "RustArenaBridge",
-        "cookie_configured": has_cookie,
-        "queued_captcha_tickets": ticket_count,
+        "browser_worker_connected": worker_connected,
         "registered_models": model_count
     }))
 }
@@ -228,87 +216,12 @@ fn check_auth(headers: &HeaderMap, expected: &str) -> bool {
     false
 }
 
-async fn sync_models_from_arena(state: &Arc<AppState>) -> Result<usize, String> {
-    let cookie = state.cookie_header.read().await.clone();
-    let mut req = state
-        .http
-        .get("https://arena.ai/?mode=direct")
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "text/html,application/xhtml+xml");
-    if !cookie.is_empty() {
-        req = req.header("Cookie", cookie);
-    }
-
-    let html = req
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // Unescape Next.js flight payload quotes
-    let unescaped = html.replace("\\\"", "\"");
-    let re = Regex::new(
-        r#"\{"id":"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})","publicName":"([^"]+)""#,
-    )
-    .map_err(|e| e.to_string())?;
-
-    let mut map = state.models.write().await;
-    let mut added = 0;
-    for cap in re.captures_iter(&unescaped) {
-        let uuid = cap[1].to_string();
-        let name = cap[2].to_string();
-        let lower = name.to_lowercase();
-        let modality = if lower.contains("imagen")
-            || lower.contains("flux")
-            || lower.contains("dall-e")
-            || lower.contains("seedream")
-            || lower.contains("recraft")
-            || lower.contains("ideogram")
-            || lower.contains("midjourney")
-            || lower.contains("gpt-image")
-        {
-            "image"
-        } else if lower.contains("veo")
-            || lower.contains("sora")
-            || lower.contains("kling")
-            || lower.contains("runway")
-            || lower.contains("luma")
-            || lower.contains("hailuo")
-            || lower.contains("wan")
-        {
-            "video"
-        } else if lower.contains("search") || lower.contains("sonar") || lower.contains("grounding") {
-            "search"
-        } else {
-            "chat"
-        };
-
-        map.insert(
-            name.clone(),
-            ArenaModel {
-                id: name,
-                uuid,
-                modality: modality.into(),
-                owned_by: "arena".into(),
-            },
-        );
-        added += 1;
-    }
-    println!("[RustArenaBridge] Synced {} models from arena.ai", added);
-    Ok(added)
-}
-
 async fn list_models(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     if !check_auth(&headers, &state.api_key) {
         return Err(StatusCode::UNAUTHORIZED);
-    }
-    if state.models.read().await.len() <= 6 {
-        let _ = sync_models_from_arena(&state).await;
     }
     let models = state.models.read().await;
     let mut data: Vec<Value> = models
@@ -327,22 +240,6 @@ async fn list_models(
     Ok(Json(json!({ "object": "list", "data": data })))
 }
 
-async fn check_pending(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    if !check_auth(&headers, &state.api_key) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let pending = *state.pending_requests.read().await;
-    let queued = state.tickets.read().await.len();
-    Ok(Json(json!({
-        "need_token": pending > 0 || queued == 0,
-        "pending_requests": pending,
-        "queued_tickets": queued
-    })))
-}
-
 async fn push_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -351,76 +248,59 @@ async fn push_session(
     if !check_auth(&headers, &state.api_key) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    if let Some(cookie) = payload.cookie {
-        if !cookie.trim().is_empty() {
-            *state.cookie_header.write().await = cookie.trim().to_string();
-        }
-    }
+    *state.last_worker_seen.write().await = Some(Instant::now());
     if let Some(models) = payload.models {
         let mut map = state.models.write().await;
         for m in models {
             map.insert(m.id.clone(), m);
         }
     }
-    if let (Some(rc), Some(cx)) = (payload.recaptcha_v2_token, payload.cx) {
-        if !rc.trim().is_empty() && !cx.trim().is_empty() {
-            let mut q = state.tickets.write().await;
-            // Purge tickets older than 110 seconds (reCAPTCHA v2 expires ~120s)
-            q.retain(|t| t.created_at.elapsed() < Duration::from_secs(110));
-            q.push_back(CaptchaTicket {
-                recaptcha_token: rc.trim().to_string(),
-                cx: cx.trim().to_string(),
-                created_at: Instant::now(),
-            });
-            drop(q);
-            state.ticket_notify.notify_one();
-        }
-    }
     Ok(Json(json!({
         "status": "ok",
-        "queued_tickets": state.tickets.read().await.len(),
         "total_models": state.models.read().await.len()
     })))
 }
 
-async fn acquire_ticket(state: &Arc<AppState>) -> Result<CaptchaTicket, String> {
-    {
-        let mut q = state.tickets.write().await;
-        while let Some(t) = q.pop_front() {
-            if t.created_at.elapsed() < Duration::from_secs(110) {
-                return Ok(t);
-            }
-        }
+async fn next_job(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if !check_auth(&headers, &state.api_key) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    *state.last_worker_seen.write().await = Some(Instant::now());
+
+    if let Some(job) = state.job_queue.write().await.pop_front() {
+        return Ok(Json(json!({ "job": job })));
     }
 
-    // Signal browser helper that a request is waiting for a fresh token
-    {
-        let mut p = state.pending_requests.write().await;
-        *p += 1;
+    let _ = tokio::time::timeout(Duration::from_secs(20), state.job_notify.notified()).await;
+    *state.last_worker_seen.write().await = Some(Instant::now());
+
+    if let Some(job) = state.job_queue.write().await.pop_front() {
+        Ok(Json(json!({ "job": job })))
+    } else {
+        Ok(Json(json!({ "job": Value::Null })))
     }
+}
 
-    let wait_res = tokio::time::timeout(Duration::from_secs(20), state.ticket_notify.notified()).await;
-
-    {
-        let mut p = state.pending_requests.write().await;
-        *p = p.saturating_sub(1);
+async fn submit_job_result(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(sub): Json<JobResultSubmission>,
+) -> Result<Json<Value>, StatusCode> {
+    if !check_auth(&headers, &state.api_key) {
+        return Err(StatusCode::UNAUTHORIZED);
     }
-
-    if wait_res.is_ok() {
-        let mut q = state.tickets.write().await;
-        while let Some(t) = q.pop_front() {
-            if t.created_at.elapsed() < Duration::from_secs(110) {
-                return Ok(t);
-            }
-        }
+    *state.last_worker_seen.write().await = Some(Instant::now());
+    if let Some(tx) = state.waiters.write().await.remove(&sub.job_id) {
+        let _ = tx.send(sub);
     }
-
-    Err("No valid recaptchaV2Token/cx available. Keep arena.ai open with arena-helper.user.js or set RECAPTCHA_TOKEN & CX_TOKEN.".into())
+    Ok(Json(json!({ "status": "ok" })))
 }
 
 async fn resolve_model(state: &Arc<AppState>, requested: Option<&str>, fallback_modality: &str) -> (String, String) {
     let name = requested.unwrap_or("gpt-6.1-terra-low").trim();
-    // Direct UUID passed by caller
     if name.len() == 36 && name.chars().filter(|c| *c == '-').count() == 4 {
         return (name.to_string(), fallback_modality.to_string());
     }
@@ -433,7 +313,6 @@ async fn resolve_model(state: &Arc<AppState>, requested: Option<&str>, fallback_
         };
         return (m.uuid.clone(), mod_str);
     }
-    // Case-insensitive match
     let lower = name.to_lowercase();
     for m in map.values() {
         if m.id.to_lowercase() == lower {
@@ -445,7 +324,6 @@ async fn resolve_model(state: &Arc<AppState>, requested: Option<&str>, fallback_
             return (m.uuid.clone(), mod_str);
         }
     }
-    // Fallback to gpt-6.1-terra-low UUID unless battle/video/image/search mode
     if fallback_modality == "chat" && !lower.contains("battle") {
         ("01a17964-d631-70ad-99d5-54f60ed1b6cd".into(), "chat".into())
     } else {
@@ -539,71 +417,49 @@ async fn call_arena_evaluation(
     model_b_uuid: Option<&str>,
     modality: &str,
 ) -> Result<ArenaEvalResult, String> {
-    let cookie = state.cookie_header.read().await.clone();
-    if cookie.is_empty() {
-        return Err("COOKIE_HEADER is empty on server.".into());
-    }
-
-    let ticket = acquire_ticket(state).await?;
-    let eval_id = Uuid::now_v7().to_string();
-    let user_msg_id = Uuid::now_v7().to_string();
-    let model_a_msg_id = Uuid::now_v7().to_string();
-
+    let job_id = Uuid::new_v4().to_string();
     let mode = if model_a_uuid.is_empty() {
-        "battle"
+        "battle".to_string()
     } else {
-        "direct-battle"
+        "direct-battle".to_string()
     };
 
-    let mut body = json!({
-        "id": eval_id,
-        "mode": mode,
-        "userMessageId": user_msg_id,
-        "modelAMessageId": model_a_msg_id,
-        "userMessage": {
-            "content": prompt,
-            "experimental_attachments": attachments,
-            "metadata": {}
-        },
-        "modality": modality,
-        "cx": ticket.cx,
-        "recaptchaV2Token": ticket.recaptcha_token
-    });
+    let job = EvalJob {
+        job_id: job_id.clone(),
+        eval_id: Uuid::now_v7().to_string(),
+        user_message_id: Uuid::now_v7().to_string(),
+        model_a_message_id: Uuid::now_v7().to_string(),
+        model_b_message_id: Uuid::now_v7().to_string(),
+        mode,
+        model_a_id: model_a_uuid.to_string(),
+        model_b_id: model_b_uuid.unwrap_or("").to_string(),
+        prompt: prompt.to_string(),
+        attachments,
+        modality: modality.to_string(),
+    };
 
-    if !model_a_uuid.is_empty() {
-        body["modelAId"] = Value::String(model_a_uuid.to_string());
-    }
-    if let Some(b_uuid) = model_b_uuid {
-        if !b_uuid.is_empty() {
-            body["modelBId"] = Value::String(b_uuid.to_string());
-            body["modelBMessageId"] = Value::String(Uuid::now_v7().to_string());
+    let (tx, rx) = oneshot::channel();
+    state.waiters.write().await.insert(job_id.clone(), tx);
+    state.job_queue.write().await.push_back(job);
+    state.job_notify.notify_one();
+
+    let timeout_secs = if modality == "video" { 480 } else { 150 };
+    let sub = match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => return Err("Worker channel closed unexpectedly.".into()),
+        Err(_) => {
+            state.waiters.write().await.remove(&job_id);
+            return Err("Timed out waiting for Chrome Arena worker. Keep https://arena.ai/chat open in Chrome.".into());
         }
+    };
+
+    if !sub.ok {
+        return Err(sub.error.unwrap_or_else(|| {
+            format!("Arena returned HTTP {}", sub.status.unwrap_or(500))
+        }));
     }
 
-    let resp = state
-        .http
-        .post("https://arena.ai/nextjs-api/stream/create-evaluation")
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "*/*")
-        .header("Content-Type", "application/json")
-        .header("Origin", "https://arena.ai")
-        .header("Referer", "https://arena.ai/")
-        .header("Cookie", cookie)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Arena HTTP request failed: {}", e))?;
-
-    let status = resp.status();
-    let raw = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed reading Arena stream: {}", e))?;
-
-    if !status.is_success() {
-        return Err(format!("Arena returned HTTP {}: {}", status, raw));
-    }
-
+    let raw = sub.raw_stream.unwrap_or_default();
     let mut text_a = String::new();
     let mut reasoning_a = String::new();
     let mut media_a = Vec::new();
