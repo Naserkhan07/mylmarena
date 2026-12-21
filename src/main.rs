@@ -521,11 +521,20 @@ async fn mark_model_unavailable(state: &Arc<AppState>, uuid: &str) {
     state.models.write().await.retain(|_, m| m.uuid != uuid);
 }
 
-fn is_unavailable_model_error(err: &str) -> bool {
+fn is_permanent_unavailable_error(err: &str) -> bool {
     let lower = err.to_lowercase();
     lower.contains("no longer available")
         || lower.contains("not available for user selection")
         || lower.contains("models not found")
+}
+
+fn is_retryable_model_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    is_permanent_unavailable_error(err)
+        || lower.contains("429")
+        || lower.contains("prompt failed")
+        || lower.contains("rate limit")
+        || lower.contains("overloaded")
 }
 
 fn extract_prompt_and_attachments(messages: &[Value]) -> (String, Vec<Value>) {
@@ -716,8 +725,10 @@ async fn run_with_fallback(
         match call_arena_evaluation(state, prompt, attachments.clone(), &uuid, None, &modality).await {
             Ok(res) => return Ok((name, res)),
             Err(e) => {
-                if is_unavailable_model_error(&e) {
-                    mark_model_unavailable(state, &uuid).await;
+                if is_retryable_model_error(&e) {
+                    if is_permanent_unavailable_error(&e) {
+                        mark_model_unavailable(state, &uuid).await;
+                    }
                     last_err = e;
                     continue;
                 }
@@ -1020,3 +1031,4 @@ async fn arena_compare(
     }))
     .into_response()
 }
+
