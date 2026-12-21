@@ -64,6 +64,7 @@ struct AppState {
     disabled_uuids: RwLock<HashSet<String>>,
     discovered_routes: RwLock<Vec<String>>,
     captured_templates: RwLock<HashMap<String, Value>>,
+    video_jobs: RwLock<HashMap<String, Value>>,
     job_queue: RwLock<VecDeque<EvalJob>>,
     job_notify: Notify,
     waiters: RwLock<HashMap<String, oneshot::Sender<JobResultSubmission>>>,
@@ -73,6 +74,11 @@ struct AppState {
 #[derive(Deserialize)]
 struct ModelsQuery {
     modality: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VideoStatusQuery {
+    job_id: String,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +100,8 @@ struct VideoGenRequest {
     model: Option<String>,
     prompt: String,
     image: Option<String>,
+    #[serde(rename = "async")]
+    is_async: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +191,7 @@ async fn main() {
         disabled_uuids: RwLock::new(HashSet::new()),
         discovered_routes: RwLock::new(Vec::new()),
         captured_templates: RwLock::new(HashMap::new()),
+        video_jobs: RwLock::new(HashMap::new()),
         job_queue: RwLock::new(VecDeque::new()),
         job_notify: Notify::new(),
         waiters: RwLock::new(HashMap::new()),
@@ -196,6 +205,7 @@ async fn main() {
         .route("/v1/images/generations", post(image_generations))
         .route("/v1/images/edits", post(image_edits))
         .route("/v1/videos/generations", post(video_generations))
+        .route("/v1/videos/status", get(video_status))
         .route("/v1/arena/compare", post(arena_compare))
         .route("/v1/arena/session", post(push_session))
         .route("/v1/arena/next-job", get(next_job))
@@ -225,6 +235,7 @@ async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let routes = state.discovered_routes.read().await.clone();
     Json(json!({
         "status": "ok",
+        "version": "1.2.0",
         "service": "RustArenaBridge",
         "browser_worker_connected": worker_connected,
         "registered_models": model_count,
@@ -372,6 +383,19 @@ fn ranked_candidates_for_category(
     category: &str,
     needs_vision: bool,
 ) -> Vec<(String, String, String)> {
+    if category == "video" {
+        let mut out = vec![("arena-video-battle".into(), "".into(), "video".into())];
+        for kw in ["wan2.7-t2v", "seedance-v1-pro", "kling-v3", "hailuo-3"] {
+            if let Some(m) = map.values().find(|m| {
+                !m.uuid.is_empty() && !disabled.contains(&m.uuid) && m.modality == "video" && m.id.to_lowercase().contains(kw)
+            }) {
+                out.push((m.id.clone(), m.uuid.clone(), "video".into()));
+                break;
+            }
+        }
+        return out;
+    }
+
     let preferred_keywords: &[&str] = match category {
         "search" => &[
             "gpt-6.1-terra-low",
@@ -387,13 +411,6 @@ fn ranked_candidates_for_category(
             "flux-3.1-image",
             "recraft-v4.1-flash-v2",
             "seedream-5.0-pro",
-        ],
-        "video" => &[
-            "veo-3.1-fast-audio",
-            "sora-2",
-            "kling-v3",
-            "seedance-v1-pro",
-            "hailuo-3",
         ],
         "code" => &[
             "claude-opus-5.5-high",
@@ -452,7 +469,6 @@ fn ranked_candidates_for_category(
         push_if_valid(m, &mut out, &mut seen_uuids);
     }
 
-    // Keep to 2 attempts so we never trigger Arena's rapid-request 429 limit
     out.truncate(2);
     out
 }
@@ -481,7 +497,7 @@ async fn resolve_candidates(
         "arena-vision" => Some("vision"),
         "arena-search" => Some("search"),
         "arena-image" => Some("image"),
-        "arena-video" => Some("video"),
+        "arena-video" | "arena-video-battle" => Some("video"),
         "arena-code" => Some("code"),
         _ => None,
     };
@@ -959,6 +975,37 @@ async fn image_edits(
     .into_response()
 }
 
+fn format_video_response(resolved_name: &str, eval: ArenaEvalResult) -> Value {
+    let mut data = Vec::new();
+    for url in eval.media_a {
+        data.push(json!({ "side": "A", "url": url }));
+    }
+    for url in eval.media_b {
+        data.push(json!({ "side": "B", "url": url }));
+    }
+    json!({
+        "created": chrono::Utc::now().timestamp(),
+        "model": resolved_name,
+        "data": data,
+        "text_a": eval.text_a,
+        "text_b": eval.text_b
+    })
+}
+
+async fn video_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<VideoStatusQuery>,
+) -> Response {
+    if !check_auth(&headers, &state.api_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid API key"}))).into_response();
+    }
+    match state.video_jobs.read().await.get(&q.job_id).cloned() {
+        Some(val) => Json(val).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "Video job not found"}))).into_response(),
+    }
+}
+
 async fn video_generations(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -985,6 +1032,44 @@ async fn video_generations(
         }
     };
 
+    if req.is_async.unwrap_or(false) {
+        let vid_id = Uuid::new_v4().to_string();
+        state.video_jobs.write().await.insert(
+            vid_id.clone(),
+            json!({ "id": vid_id, "status": "processing" }),
+        );
+        let st = state.clone();
+        let prompt = req.prompt.clone();
+        let id_clone = vid_id.clone();
+        tokio::spawn(async move {
+            let entry = match run_with_fallback(&st, candidates, &prompt, attachments).await {
+                Ok((resolved, eval)) => {
+                    let mut payload = format_video_response(&resolved, eval);
+                    payload["id"] = json!(id_clone);
+                    payload["status"] = json!("completed");
+                    payload
+                }
+                Err((model_name, e)) => json!({
+                    "id": id_clone,
+                    "status": "failed",
+                    "resolved_model": model_name,
+                    "error": e
+                }),
+            };
+            st.video_jobs.write().await.insert(id_clone, entry);
+        });
+
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "id": vid_id,
+                "status": "processing",
+                "poll_url": format!("/v1/videos/status?job_id={}", vid_id)
+            })),
+        )
+            .into_response();
+    }
+
     let (resolved_name, eval) = match run_with_fallback(&state, candidates, &req.prompt, attachments).await {
         Ok(r) => r,
         Err((model_name, e)) => {
@@ -992,22 +1077,7 @@ async fn video_generations(
         }
     };
 
-    let mut data = Vec::new();
-    for url in eval.media_a {
-        data.push(json!({ "side": "A", "url": url }));
-    }
-    for url in eval.media_b {
-        data.push(json!({ "side": "B", "url": url }));
-    }
-
-    Json(json!({
-        "created": chrono::Utc::now().timestamp(),
-        "model": resolved_name,
-        "data": data,
-        "text_a": eval.text_a,
-        "text_b": eval.text_b
-    }))
-    .into_response()
+    Json(format_video_response(&resolved_name, eval)).into_response()
 }
 
 async fn arena_compare(
